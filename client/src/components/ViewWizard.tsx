@@ -42,6 +42,24 @@ function isBranch(node: FilterNode): node is FilterBranch {
   return 'type' in node;
 }
 
+// Mask for the absolute-timestamp filter input: a bare YYYY-MM-DD is
+// expanded to midnight (00:00:00) in the user's browser timezone so the
+// stored value always carries the timezone designator the server requires.
+function expandDateOnlyToTimestamp(input: string): string {
+  const raw = input.trim();
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(raw);
+  if (!m) return input;
+  const [, year, month, day] = m;
+  const localMidnight = new Date(Number(year), Number(month) - 1, Number(day), 0, 0, 0);
+  const offsetMinutes = -localMidnight.getTimezoneOffset();
+  if (offsetMinutes === 0) return `${raw}T00:00:00Z`;
+  const sign = offsetMinutes > 0 ? '+' : '-';
+  const abs = Math.abs(offsetMinutes);
+  const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+  const mm = String(abs % 60).padStart(2, '0');
+  return `${raw}T00:00:00${sign}${hh}:${mm}`;
+}
+
 type Path = number[];
 
 interface LookupItem {
@@ -56,7 +74,7 @@ interface FilterReference {
   tags: string[];
 }
 
-const FILTER_FIELDS: FilterField[] = ['list', 'status', 'priority', 'due_date', 'completed_timestamp', 'notes', 'name', 'tag', 'pulled_into_user'];
+const FILTER_FIELDS: FilterField[] = ['list', 'status', 'priority', 'due_date', 'completed_timestamp', 'tag', 'pulled_into_user'];
 const OPERATORS_BY_FIELD: Record<FilterField, string[]> = {
   list: ['in', 'not_in', 'eq', 'not_eq', 'is_null', 'is_not_null'],
   status: ['in', 'not_in', 'eq', 'not_eq', 'is_null', 'is_not_null'],
@@ -108,6 +126,19 @@ function updateFilterNode(node: FilterNode, path: Path, updater: (child: FilterN
   };
 }
 
+function normalizeRelativeAnchors(node: FilterNode): FilterNode {
+  if (isBranch(node)) {
+    return { ...node, children: node.children.map(normalizeRelativeAnchors) };
+  }
+  if (node.field === 'due_date' || node.field === 'completed_timestamp') {
+    const value = node.value as DateValue | undefined;
+    if (value?.type === 'relative') {
+      return { ...node, value: { ...value, anchor: 'today' } };
+    }
+  }
+  return node;
+}
+
 function defaultOperatorForField(field: FilterField): string {
   if (field === 'notes' || field === 'name') return 'eq';
   if (field === 'due_date' || field === 'completed_timestamp') return 'lt';
@@ -135,6 +166,109 @@ function normalizeLeaf(_previous: FilterLeaf, field: FilterField, operator: stri
   if (field === 'completed_timestamp') return { field, operator, value: { type: 'absolute', timestamp: new Date().toISOString() } };
   if (field === 'list' || field === 'status' || field === 'priority') return { field, operator, value: '' };
   return { field, operator, value: '' };
+}
+
+function TagMultiSelect({
+  value,
+  availableTags,
+  onChange,
+}: {
+  value: string[];
+  availableTags: string[];
+  onChange: (tags: string[]) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [newTag, setNewTag] = useState('');
+  const tags = [...new Set([...availableTags, ...value])].sort();
+
+  const toggle = (tag: string) => {
+    onChange(value.includes(tag) ? value.filter((t) => t !== tag) : [...value, tag]);
+  };
+
+  const addNew = () => {
+    const tag = newTag.trim();
+    if (tag === '') return;
+    if (!value.includes(tag)) onChange([...value, tag]);
+    setNewTag('');
+  };
+
+  return (
+    <div className="relative">
+      <button
+        type="button"
+        onClick={() => setOpen((o) => !o)}
+        className="flex min-h-9 w-full flex-wrap items-center gap-1 rounded-md border border-input bg-background px-2 py-1.5 text-left text-sm hover:bg-muted/50"
+      >
+        {value.length === 0 ? (
+          <span className="px-1 text-muted-foreground">Select tags…</span>
+        ) : (
+          value.map((tag) => (
+            <span key={tag} className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-xs">
+              {tag}
+              <span
+                role="button"
+                aria-label={`Remove ${tag}`}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  toggle(tag);
+                }}
+                className="cursor-pointer px-0.5 text-muted-foreground hover:text-foreground"
+              >
+                ×
+              </span>
+            </span>
+          ))
+        )}
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-10" onClick={() => setOpen(false)} />
+          <div className="absolute z-20 mt-1 max-h-60 w-full overflow-y-auto rounded-md border border-border bg-background p-1 shadow-md">
+            <div className="mb-1 flex items-center gap-1 border-b border-border p-1">
+              <input
+                value={newTag}
+                onChange={(e) => setNewTag(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter') {
+                    e.preventDefault();
+                    addNew();
+                  }
+                }}
+                placeholder="New tag…"
+                className="h-7 flex-1 rounded border border-input bg-background px-2 text-xs"
+              />
+              <button
+                type="button"
+                onClick={addNew}
+                disabled={newTag.trim() === ''}
+                className="h-7 shrink-0 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+              >
+                Add
+              </button>
+            </div>
+            {tags.map((tag) => (
+              <label
+                key={tag}
+                className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted/50"
+              >
+                <input
+                  type="checkbox"
+                  checked={value.includes(tag)}
+                  onChange={() => toggle(tag)}
+                />
+                {tag}
+              </label>
+            ))}
+            {tags.length === 0 && (
+              <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                No tags exist yet — type one above to create the first.
+              </p>
+            )}
+          </div>
+        </>
+      )}
+    </div>
+  );
 }
 
 export function ViewWizard({
@@ -195,7 +329,7 @@ export function ViewWizard({
         return out;
       }),
       include: { subtasks: { mode: subtaskMode } },
-      ...(filter == null ? {} : { filter }),
+      ...(filter == null ? {} : { filter: normalizeRelativeAnchors(filter) }),
     };
   }, [layout, groupBy, sort, subtaskMode, filterRoot]);
 
@@ -274,7 +408,19 @@ export function ViewWizard({
     setFilterRoot((root) => root == null ? root : updateFilterNode(root, path, updater));
 
   const patchLeaf = (path: Path, patch: Partial<FilterLeaf>) =>
-    setValue(path, (node): FilterNode => isBranch(node) ? node : { ...node, ...patch });
+    setValue(path, (node): FilterNode => {
+      if (isBranch(node)) return node;
+      const next: FilterLeaf = { ...node, ...patch };
+      // A leaf carries exactly one value envelope (value, values, or neither).
+      // Drop the stale envelope so operator changes cannot serialize both.
+      if ('value' in patch) delete next.values;
+      if ('values' in patch) delete next.value;
+      if (!('value' in patch) && !('values' in patch) && ('field' in patch || 'operator' in patch)) {
+        delete next.value;
+        delete next.values;
+      }
+      return next;
+    });
 
   const addChild = (path: Path, node: FilterNode) =>
     setValue(path, (branch): FilterNode => isBranch(branch) ? { ...branch, children: [...branch.children, node] } : branch);
@@ -311,24 +457,66 @@ export function ViewWizard({
           </select>
         </label>
         {value?.type === 'relative' ? (
-          <div className="grid gap-2 grid-cols-3">
-            <label className="flex flex-col gap-1">Anchor
-              <select className={inputClass} value={value.anchor} onChange={(e) => patchLeaf(path, { value: { ...value, anchor: e.target.value as 'now' | 'today' }, operator: leaf.operator, field: leaf.field })}>
-                <option value="now">Now</option><option value="today">Today</option>
-              </select>
-            </label>
+          <div className="grid gap-2 grid-cols-2">
             <label className="flex flex-col gap-1">Offset
-              <input type="number" className={inputClass} value={value.offset?.amount ?? 0} onChange={(e) => patchLeaf(path, { value: { ...value, offset: { amount: Number(e.target.value), unit: value.offset?.unit ?? 'days' } }, operator: leaf.operator, field: leaf.field })} />
+              <input
+                type="number"
+                step={1}
+                className={inputClass}
+                defaultValue={String(value.offset?.amount ?? 0)}
+                onBlur={(e) => {
+                  const parsed = e.target.value === '' ? 0 : Number(e.target.value);
+                  const amount = Number.isNaN(parsed) ? 0 : parsed;
+                  patchLeaf(path, {
+                    value: {
+                      ...value,
+                      anchor: 'today',
+                      offset: { amount, unit: value.offset?.unit ?? 'days' },
+                    },
+                    operator: leaf.operator,
+                    field: leaf.field,
+                  });
+                }}
+              />
             </label>
             <label className="flex flex-col gap-1">Unit
-              <select className={inputClass} value={value.offset?.unit ?? 'days'} onChange={(e) => patchLeaf(path, { value: { ...value, offset: { amount: value.offset?.amount ?? 0, unit: e.target.value as 'days' | 'weeks' | 'months' } }, operator: leaf.operator, field: leaf.field })}>
-                <option value="days">Days</option><option value="weeks">Weeks</option><option value="months">Months</option>
+              <select
+                className={inputClass}
+                value={value.offset?.unit ?? 'days'}
+                onChange={(e) => patchLeaf(path, {
+                  value: {
+                    ...value,
+                    anchor: 'today',
+                    offset: {
+                      amount: value.offset?.amount ?? 0,
+                      unit: e.target.value as 'days' | 'weeks' | 'months',
+                    },
+                  },
+                  operator: leaf.operator,
+                  field: leaf.field,
+                })}
+              >
+                <option value="days">Days</option>
+                <option value="weeks">Weeks</option>
+                <option value="months">Months</option>
               </select>
             </label>
           </div>
         ) : kind === 'timestamp' ? (
           <label className="flex flex-col gap-1">ISO timestamp (with timezone)
-            <input className={inputClass} value={value.timestamp ?? ''} placeholder="2026-12-31T23:59:00Z" onChange={(e) => patchLeaf(path, { value: { type: 'absolute', timestamp: e.target.value }, operator: leaf.operator, field: leaf.field })} />
+            <input
+              className={inputClass}
+              value={value.timestamp ?? ''}
+              placeholder="2026-12-31 or 2026-12-31T23:59:00Z"
+              onChange={(e) => patchLeaf(path, { value: { type: 'absolute', timestamp: e.target.value }, operator: leaf.operator, field: leaf.field })}
+              onBlur={(e) => {
+                const masked = expandDateOnlyToTimestamp(e.target.value);
+                if (masked !== e.target.value) {
+                  patchLeaf(path, { value: { type: 'absolute', timestamp: masked }, operator: leaf.operator, field: leaf.field });
+                }
+              }}
+            />
+            <span className="text-xs text-muted-foreground">Enter just a date and the time fills in as 00:00:00 in your time zone.</span>
           </label>
         ) : (
           <label className="flex flex-col gap-1">Date
@@ -375,9 +563,12 @@ export function ViewWizard({
             <input className={`${inputClass} mt-2`} value={String(leaf.value ?? '')} onChange={(e) => patchLeaf(path, { value: e.target.value })} placeholder="UUID" />
           ) : arrayOp && leaf.field === 'tag' ? (
             <div className="mt-2">
-              <label className="text-xs text-muted-foreground">Tags (one per line)</label>
-              <textarea className={`${inputClass} min-h-[70px]`} value={(leaf.values ?? []).join('\n')} onChange={(e) => patchLeaf(path, { values: e.target.value.split('\n').filter((v) => v !== '') })} />
-              {reference?.tags.length ? <p className="mt-1 text-xs text-muted-foreground">Suggestions: {reference.tags.join(', ')}</p> : null}
+              <label className="text-xs text-muted-foreground">Tags</label>
+              <TagMultiSelect
+                value={leaf.values ?? []}
+                availableTags={reference?.tags ?? []}
+                onChange={(values) => patchLeaf(path, { values })}
+              />
             </div>
           ) : arrayOp && options.length > 0 ? (
             <select multiple className={`${inputClass} mt-2 min-h-[90px]`} value={leaf.values ?? []} onChange={(e) => patchLeaf(path, { values: Array.from(e.target.selectedOptions).map((o) => o.value) })}>

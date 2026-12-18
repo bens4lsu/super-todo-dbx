@@ -3,7 +3,7 @@
 // per the Task View Filter Specification v1; views that fail validation are
 // rendered as a structured validation-error panel instead of a board.
 
-import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
+import { Fragment, useCallback, useEffect, useMemo, useState, type ReactNode } from 'react';
 import { Settings } from 'lucide-react';
 import { Card, CardContent, CardHeader, CardTitle, Input } from '@databricks/appkit-ui/react';
 import { ViewWizard, type ViewWizardSource } from '../components/ViewWizard';
@@ -148,7 +148,7 @@ const LIST_COLUMN_CLASSES: Record<string, string> = {
 };
 
 const STATUS_COLUMN_CLASSES: Record<string, string> = {
-  'Not Started': 'bg-muted/15 border-border/40',
+  'Not Started': 'bg-muted/25 border-border/80',
   'In Progress': 'bg-blue-100/15 border-blue-300/40',
   'Waiting on Others': 'bg-yellow-100/15 border-yellow-300/40',
   Complete: 'bg-green-100/15 border-green-300/40',
@@ -160,6 +160,17 @@ function Chip({ children, className }: { children: ReactNode; className?: string
   return (
     <span
       className={`inline-flex items-center rounded-md border px-1.5 py-0.5 text-xs font-medium whitespace-nowrap ${className ?? 'bg-muted text-muted-foreground border-border'}`}
+    >
+      {children}
+    </span>
+  );
+}
+
+// Ticket-shaped tag chip: flat left edge, rounded right edge, violet tint.
+function TagChip({ children }: { children: ReactNode }) {
+  return (
+    <span
+      className="inline-flex items-center rounded-l-none rounded-r-full border border-violet-300 bg-muted px-1.5 py-0.5 text-xs font-medium text-violet-700 whitespace-nowrap"
     >
       {children}
     </span>
@@ -269,7 +280,7 @@ function TaskCard({
           <Chip className="bg-success/15 text-success border-success/30">Done</Chip>
         )}
         {showTags && task.tags.map((tag) => (
-          <Chip key={tag}>{tag}</Chip>
+          <TagChip key={tag}>{tag}</TagChip>
         ))}
         {!task.from_filter && <Chip className="border-dashed">↳ subtask</Chip>}
       </div>
@@ -300,6 +311,9 @@ function TaskCard({
             </button>
           ))}
         </div>
+      )}
+      {formatCreatedDate(task.created_at) != null && (
+        <p className="mt-2 text-xs text-muted-foreground/70">{formatCreatedDate(task.created_at)}</p>
       )}
     </div>
   );
@@ -491,6 +505,75 @@ function ListBoard({
   );
 }
 
+const TABLE_TASK_COLUMNS = [
+  { key: 'name', label: 'Name' },
+  { key: 'list', label: 'List' },
+  { key: 'status', label: 'Status' },
+  { key: 'priority', label: 'Priority' },
+  { key: 'tag', label: 'Tags' },
+  { key: 'due_date', label: 'Due date' },
+  { key: 'created', label: 'Created' },
+];
+
+const TABLE_TRAILING_COLUMNS = [
+  { key: 'related', label: 'Related' },
+  { key: 'shared', label: 'Shared' },
+];
+
+// Sort values mirror the visible cells: priority sorts by its numeric order,
+// Related by linked-task count, and Shared by user/vessel share count.
+function tableSortValue(task: BoardTask, key: string): string | number | null {
+  switch (key) {
+    case 'name':
+      return task.name;
+    case 'list':
+      return task.display_list_name ?? task.list_name ?? null;
+    case 'status':
+      return task.status_label ?? null;
+    case 'priority':
+      return task.priority_order ?? null;
+    case 'tag':
+      return task.tags.length > 0 ? task.tags.join(', ') : null;
+    case 'due_date':
+      return task.due_date ?? null;
+    case 'created':
+      return task.created_at;
+    case 'related':
+      return task.related_task_count;
+    case 'shared':
+      return task.other_user_count + task.vessel_task_count;
+    default:
+      return null;
+  }
+}
+
+// Search text mirrors the visible cells, so filtering never matches hidden
+// fields such as internal ids or notes.
+function tableSearchText(task: BoardTask, key: string): string {
+  switch (key) {
+    case 'name':
+      return task.name;
+    case 'list':
+      return task.display_list_name ?? task.list_name ?? '';
+    case 'status':
+      return task.status_label ?? '';
+    case 'priority':
+      return task.priority_label ?? '';
+    case 'tag':
+      return task.tags.join(', ');
+    case 'due_date':
+      return task.due_date ?? '';
+    case 'created':
+      return formatCreatedDate(task.created_at) ?? '';
+    case 'related':
+      return String(task.related_task_count);
+    case 'shared':
+      return String(task.other_user_count + task.vessel_task_count);
+    default:
+      return '';
+  }
+}
+
 function TableBoard({
   board,
   onOpen,
@@ -500,17 +583,64 @@ function TableBoard({
   onOpen: (task: BoardTask) => void;
   onComplete: (task: BoardTask) => Promise<void>;
 }) {
+  const [filter, setFilter] = useState('');
+  const [sortColumn, setSortColumn] = useState<string | null>(null);
+  const [sortDirection, setSortDirection] = useState<'asc' | 'desc'>('asc');
+
   // Grouped fields are already labeled by their section headers, so omit
   // them from the row to avoid repeating the same value in both places.
-  const taskColumns = [
-    { key: 'name', label: 'Name' },
-    { key: 'list', label: 'List' },
-    { key: 'status', label: 'Status' },
-    { key: 'priority', label: 'Priority' },
-    { key: 'tag', label: 'Tags' },
-    { key: 'due_date', label: 'Due date' },
-  ].filter((column) => column.key !== board.group_by);
-  const headings = ['', ...taskColumns.map((column) => column.label), 'Related', 'Shared'];
+  const taskColumns = useMemo(
+    () => TABLE_TASK_COLUMNS.filter((column) => column.key !== board.group_by),
+    [board.group_by],
+  );
+  const headerColumns = useMemo(
+    () => [...taskColumns, ...TABLE_TRAILING_COLUMNS],
+    [taskColumns],
+  );
+
+  const query = filter.trim().toLowerCase();
+  const visibleTasks = useMemo(() => {
+    if (query === '') return board.tasks;
+    return board.tasks.filter((task) =>
+      headerColumns.some((column) => tableSearchText(task, column.key).toLowerCase().includes(query)),
+    );
+  }, [board.tasks, headerColumns, query]);
+
+  const toggleSort = (key: string) => {
+    if (sortColumn === key) {
+      setSortDirection((direction) => (direction === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortColumn(key);
+      setSortDirection('asc');
+    }
+  };
+
+  // Rows keep the server's view sort until a header is tapped; after that,
+  // nulls sink to the bottom in both directions and numbers compare numerically.
+  const sortedTasks = useMemo(() => {
+    if (sortColumn == null) return visibleTasks;
+    const dir = sortDirection === 'asc' ? 1 : -1;
+    return [...visibleTasks].sort((a, b) => {
+      const av = tableSortValue(a, sortColumn);
+      const bv = tableSortValue(b, sortColumn);
+      if (av == null && bv == null) return 0;
+      if (av == null) return 1;
+      if (bv == null) return -1;
+      if (typeof av === 'number' && typeof bv === 'number') return (av - bv) * dir;
+      return String(av).localeCompare(String(bv)) * dir;
+    });
+  }, [visibleTasks, sortColumn, sortDirection]);
+
+  // Grouped rows: keep the server's group order, but let the user's current
+  // sort and filter apply inside each group. Group headers are rendered as
+  // full-width section rows so the grouping is visible in the table view.
+  const groupedTasks = useMemo(() => {
+    if (board.group_by === 'none') return [];
+    return groupColumns(board).map((group) => ({
+      ...group,
+      tasks: sortedTasks.filter((task) => group.tasks.some((groupTask) => groupTask.id === task.id)),
+    }));
+  }, [board, sortedTasks]);
 
   const taskCell = (task: BoardTask, key: string) => {
     switch (key) {
@@ -533,86 +663,202 @@ function TableBoard({
             {task.tags.length > 0 ? task.tags.join(', ') : '—'}
           </td>
         );
+      case 'created':
+        return (
+          <td className="px-3 py-2 whitespace-nowrap text-muted-foreground">
+            {formatCreatedDate(task.created_at) ?? '—'}
+          </td>
+        );
       default:
         return <td className="px-3 py-2">{task.due_date ?? '—'}</td>;
     }
   };
 
   return (
-    <div className="max-h-[70dvh] overflow-auto rounded-lg border border-border">
-      <table className="w-full text-sm">
-        <thead>
-          <tr className="bg-muted">
-            {headings.map((h) => (
-              <th key={h} className="sticky top-0 z-10 border-b border-border bg-muted px-3 py-2 text-left font-semibold">
-                {h === '' ? <span className="sr-only">Complete task</span> : h}
+    <div className="flex flex-col gap-3">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <span className="text-sm text-muted-foreground">
+          {sortedTasks.length} of {board.tasks.length} tasks
+        </span>
+        <Input
+          placeholder="Filter tasks…"
+          value={filter}
+          onChange={(e) => setFilter(e.target.value)}
+          aria-label="Filter tasks"
+          className="max-w-xs"
+        />
+      </div>
+      <div className="max-h-[70dvh] overflow-auto rounded-lg border border-border">
+        <table className="w-full text-sm">
+          <thead>
+            <tr className="bg-muted">
+              <th className="sticky top-0 z-10 border-b border-border bg-muted px-3 py-2 text-left font-semibold">
+                <span className="sr-only">Complete task</span>
               </th>
-            ))}
-          </tr>
-        </thead>
-        <tbody>
-          {board.tasks.length === 0 ? (
-            <tr>
-              <td colSpan={headings.length} className="px-3 py-4 text-muted-foreground italic">
-                No tasks match this view.
-              </td>
-            </tr>
-          ) : (
-            board.tasks.map((task) => {
-              const done = isTaskComplete(task);
-              const shared = task.other_user_count > 0 || task.vessel_task_count > 0;
-              return (
-                <tr
-                  key={task.id}
-                  onClick={() => onOpen(task)}
-                  className="cursor-pointer border-b border-border last:border-b-0 hover:bg-muted/50"
+              {headerColumns.map((column) => (
+                <th
+                  key={column.key}
+                  className="sticky top-0 z-10 border-b border-border bg-muted px-3 py-2 text-left font-semibold"
+                  aria-sort={
+                    sortColumn === column.key
+                      ? sortDirection === 'asc'
+                        ? 'ascending'
+                        : 'descending'
+                      : undefined
+                  }
                 >
-                  <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
-                    <input
-                      type="checkbox"
-                      checked={done}
-                      disabled={done}
-                      aria-label={`Complete ${task.name}`}
-                      onChange={() => {
-                        if (!done) void onComplete(task);
-                      }}
-                    />
-                  </td>
-                  {taskColumns.map((column) => taskCell(task, column.key))}
-                  <td className="px-3 py-2 whitespace-nowrap">
-                    <span
-                      title={task.active_linked_task_count > 0 ? 'Active linked tasks' : 'All linked tasks are Complete or Canceled'}
-                      aria-label={`${task.related_task_count} related task(s)`}
+                  <button
+                    type="button"
+                    onClick={() => toggleSort(column.key)}
+                    className="inline-flex items-center gap-1 hover:text-foreground"
+                  >
+                    {column.label}
+                    {sortColumn === column.key && (
+                      <span aria-hidden="true">{sortDirection === 'asc' ? '↑' : '↓'}</span>
+                    )}
+                  </button>
+                </th>
+              ))}
+            </tr>
+          </thead>
+          <tbody>
+            {board.tasks.length === 0 ? (
+              <tr>
+                <td colSpan={headerColumns.length + 1} className="px-3 py-4 text-muted-foreground italic">
+                  No tasks match this view.
+                </td>
+              </tr>
+            ) : sortedTasks.length === 0 ? (
+              <tr>
+                <td colSpan={headerColumns.length + 1} className="px-3 py-4 text-muted-foreground italic">
+                  No tasks match the filter.
+                </td>
+              </tr>
+            ) : board.group_by === 'none' ? (
+              sortedTasks.map((task) => {
+                const done = isTaskComplete(task);
+                const shared = task.other_user_count > 0 || task.vessel_task_count > 0;
+                return (
+                  <tr
+                    key={task.id}
+                    onClick={() => onOpen(task)}
+                    className="cursor-pointer border-b border-border last:border-b-0 hover:bg-muted/50"
+                  >
+                    <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
+                      <input
+                        type="checkbox"
+                        checked={done}
+                        disabled={done}
+                        aria-label={`Complete ${task.name}`}
+                        onChange={() => {
+                          if (!done) void onComplete(task);
+                        }}
+                      />
+                    </td>
+                    {taskColumns.map((column) => taskCell(task, column.key))}
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <span
+                        title={task.active_linked_task_count > 0 ? 'Active linked tasks' : 'All linked tasks are Complete or Canceled'}
+                        aria-label={`${task.related_task_count} related task(s)`}
+                      >
+                        {task.active_linked_task_count > 0
+                          ? '🔗'
+                          : task.related_task_count > 0
+                          ? '⛓️'
+                          : '—'}
+                      </span>
+                    </td>
+                    <td className="px-3 py-2 whitespace-nowrap">
+                      <span title="Task also appears in another user's or a vessel's list" aria-label="Shared with another user or vessel">
+                        {shared ? (
+                          <span className="inline-flex items-center gap-1">
+                            {task.other_user_count > 0 && (
+                              <span title={`${task.other_user_count} other user(s)`}>👤 {task.other_user_count}</span>
+                            )}
+                            {task.vessel_task_count > 0 && (
+                              <span title={`${task.vessel_task_count} vessel list(s)`}>⛵ {task.vessel_task_count}</span>
+                            )}
+                          </span>
+                        ) : (
+                          '—'
+                        )}
+                      </span>
+                    </td>
+                  </tr>
+                );
+              })
+            ) : (
+              groupedTasks.map((group) => (
+                <Fragment key={group.key}>
+                  <tr className="bg-muted/40">
+                    <td
+                      colSpan={headerColumns.length + 1}
+                      className="border-b border-border px-3 py-2 font-semibold text-foreground"
                     >
-                      {task.active_linked_task_count > 0
-                        ? '🔗'
-                        : task.related_task_count > 0
-                        ? '⛓️'
-                        : '—'}
-                    </span>
-                  </td>
-                  <td className="px-3 py-2 whitespace-nowrap">
-                    <span title="Task also appears in another user's or a vessel's list" aria-label="Shared with another user or vessel">
-                      {shared ? (
-                        <span className="inline-flex items-center gap-1">
-                          {task.other_user_count > 0 && (
-                            <span title={`${task.other_user_count} other user(s)`}>👤 {task.other_user_count}</span>
-                          )}
-                          {task.vessel_task_count > 0 && (
-                            <span title={`${task.vessel_task_count} vessel list(s)`}>⛵ {task.vessel_task_count}</span>
-                          )}
-                        </span>
-                      ) : (
-                        '—'
-                      )}
-                    </span>
-                  </td>
-                </tr>
-              );
-            })
-          )}
-        </tbody>
+                      {group.label}
+                      <span className="ml-2 text-sm font-normal text-muted-foreground">
+                        {group.tasks.length} {group.tasks.length === 1 ? 'task' : 'tasks'}
+                      </span>
+                    </td>
+                  </tr>
+                  {group.tasks.map((task) => {
+                    const done = isTaskComplete(task);
+                    const shared = task.other_user_count > 0 || task.vessel_task_count > 0;
+                    return (
+                      <tr
+                        key={task.id}
+                        onClick={() => onOpen(task)}
+                        className="cursor-pointer border-b border-border last:border-b-0 hover:bg-muted/50"
+                      >
+                        <td className="px-3 py-2" onClick={(e) => e.stopPropagation()}>
+                          <input
+                            type="checkbox"
+                            checked={done}
+                            disabled={done}
+                            aria-label={`Complete ${task.name}`}
+                            onChange={() => {
+                              if (!done) void onComplete(task);
+                            }}
+                          />
+                        </td>
+                        {taskColumns.map((column) => taskCell(task, column.key))}
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span
+                            title={task.active_linked_task_count > 0 ? 'Active linked tasks' : 'All linked tasks are Complete or Canceled'}
+                            aria-label={`${task.related_task_count} related task(s)`}
+                          >
+                            {task.active_linked_task_count > 0
+                              ? '🔗'
+                              : task.related_task_count > 0
+                              ? '⛓️'
+                              : '—'}
+                          </span>
+                        </td>
+                        <td className="px-3 py-2 whitespace-nowrap">
+                          <span title="Task also appears in another user's or a vessel's list" aria-label="Shared with another user or vessel">
+                            {shared ? (
+                              <span className="inline-flex items-center gap-1">
+                                {task.other_user_count > 0 && (
+                                  <span title={`${task.other_user_count} other user(s)`}>👤 {task.other_user_count}</span>
+                                )}
+                                {task.vessel_task_count > 0 && (
+                                  <span title={`${task.vessel_task_count} vessel list(s)`}>⛵ {task.vessel_task_count}</span>
+                                )}
+                              </span>
+                            ) : (
+                              '—'
+                            )}
+                          </span>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </Fragment>
+              ))
+            )}
+          </tbody>
       </table>
+      </div>
     </div>
   );
 }
@@ -645,6 +891,27 @@ function formatDbTimestamp(value: string | null): string {
     pad(date.getUTCMinutes()),
     pad(date.getUTCSeconds()),
   ].join(':');
+}
+
+// Card/table display date: "30 November, 2024" from a DB timestamp (same
+// fixed-UTC interpretation as formatDbTimestamp).
+function formatCreatedDate(value: string | null): string | null {
+  if (value == null) return null;
+  const match = value.match(
+    /^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(?:Z|([+-]\d{2})(?::?(\d{2}))?)?$/,
+  );
+  if (match == null) return null;
+  const [, datePart, timePart, fraction, offsetHours, offsetMinutes] = match;
+  const millis = fraction == null ? '' : `.${fraction.slice(0, 3).padEnd(3, '0')}`;
+  const offset =
+    offsetHours == null ? 'Z' : `${offsetHours}:${offsetMinutes ?? '00'}`;
+  const date = new Date(`${datePart}T${timePart}${millis}${offset}`);
+  if (Number.isNaN(date.getTime())) return null;
+  const months = [
+    'January', 'February', 'March', 'April', 'May', 'June',
+    'July', 'August', 'September', 'October', 'November', 'December',
+  ];
+  return `${date.getUTCDate()} ${months[date.getUTCMonth()]}, ${date.getUTCFullYear()}`;
 }
 
 function readonlyField(label: string, value: string) {
@@ -689,6 +956,8 @@ function relationshipLabel(relationType: string): string {
     case 'related_to': return 'Related to';
     case 'blocks': return 'Blocks';
     case 'blocked_by': return 'Blocked by';
+    case 'cloned_from': return 'Cloned from';
+    case 'cloned_to': return 'Cloned to';
     default: return 'Related';
   }
 }
@@ -723,8 +992,47 @@ function NewTaskDialog({
     tags: [],
     notes: '',
   });
+  const [availableTags, setAvailableTags] = useState<string[]>(() =>
+    [...new Set(reference.tags)].sort(),
+  );
+  const [newTag, setNewTag] = useState('');
+  const [tagsOpen, setTagsOpen] = useState(false);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [pendingRelationships, setPendingRelationships] = useState<{
+    otherTaskId: string;
+    otherTaskName: string;
+    relationshipType: string;
+  }[]>([]);
   const [saving, setSaving] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
+
+  const toggleTag = (tag: string) => {
+    setForm((current) => ({
+      ...current,
+      tags: current.tags.includes(tag)
+        ? current.tags.filter((t) => t !== tag)
+        : [...current.tags, tag],
+    }));
+  };
+
+  const addNewTag = () => {
+    const tag = newTag.trim();
+    if (tag === '') return;
+    if (!availableTags.includes(tag)) setAvailableTags((tags) => [...tags, tag].sort());
+    setForm((current) => (current.tags.includes(tag) ? current : { ...current, tags: [...current.tags, tag] }));
+    setNewTag('');
+  };
+
+  const addRelationship = (otherTaskId: string, otherTaskName: string, relationshipType: string) => {
+    setPendingRelationships((current) => {
+      if (current.some((rel) => rel.otherTaskId === otherTaskId)) return current;
+      return [...current, { otherTaskId, otherTaskName, relationshipType }];
+    });
+  };
+
+  const removeRelationship = (otherTaskId: string) => {
+    setPendingRelationships((current) => current.filter((rel) => rel.otherTaskId !== otherTaskId));
+  };
 
   const createTask = async () => {
     if (!form.name.trim()) {
@@ -749,6 +1057,10 @@ function NewTaskDialog({
           dueDate: form.dueDate,
           tags: form.tags,
           notes: form.notes,
+          relationships: pendingRelationships.map(({ otherTaskId, relationshipType }) => ({
+            otherTaskId,
+            relationshipType,
+          })),
         }),
       });
       if (!res.ok) {
@@ -777,7 +1089,17 @@ function NewTaskDialog({
         className="max-h-[85vh] w-full max-w-2xl overflow-y-auto rounded-lg border border-border bg-background p-6 shadow-lg"
         onClick={(e) => e.stopPropagation()}
       >
-        <h3 className="text-lg font-semibold text-foreground">New Task</h3>
+        <div className="flex items-center justify-between gap-3">
+          <h3 className="text-lg font-semibold text-foreground">New Task</h3>
+          <button
+            type="button"
+            onClick={() => setLinkOpen(true)}
+            disabled={saving}
+            className="h-9 rounded-md border border-input bg-background px-3 text-sm font-medium hover:bg-muted/50 disabled:opacity-50"
+          >
+            Link other tasks
+          </button>
+        </div>
         {dialogError && (
           <div className="mt-3 rounded-md bg-destructive/10 p-3 text-destructive">{dialogError}</div>
         )}
@@ -849,6 +1171,116 @@ function NewTaskDialog({
               disabled={saving}
             />
           </label>
+
+          {/* Tags multi-select copied from the edit dialog. */}
+          <div className="flex flex-col gap-1.5 sm:col-span-2">
+            <span className="text-sm font-medium text-foreground">Tags</span>
+            <div className="relative">
+              <button
+                type="button"
+                onClick={() => setTagsOpen((open) => !open)}
+                disabled={saving}
+                className="flex min-h-9 w-full flex-wrap items-center gap-1 rounded-md border border-input bg-background px-2 py-1.5 text-left text-sm hover:bg-muted/50 disabled:opacity-50"
+              >
+                {form.tags.length === 0 ? (
+                  <span className="px-1 text-muted-foreground">Select tags…</span>
+                ) : (
+                  form.tags.map((tag) => (
+                    <span key={tag} className="inline-flex items-center gap-1 rounded bg-muted px-1.5 py-0.5 text-xs">
+                      {tag}
+                      <span
+                        role="button"
+                        aria-label={`Remove ${tag}`}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleTag(tag);
+                        }}
+                        className="cursor-pointer px-0.5 text-muted-foreground hover:text-foreground"
+                      >
+                        ×
+                      </span>
+                    </span>
+                  ))
+                )}
+              </button>
+              {tagsOpen && (
+                <>
+                  <div className="fixed inset-0 z-10" onClick={() => setTagsOpen(false)} />
+                  <div className="absolute z-20 mt-1 max-h-60 w-full overflow-y-auto rounded-md border border-border bg-background p-1 shadow-md">
+                    <div className="mb-1 flex items-center gap-1 border-b border-border p-1">
+                      <Input
+                        value={newTag}
+                        onChange={(e) => setNewTag(e.target.value)}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            e.preventDefault();
+                            addNewTag();
+                          }
+                        }}
+                        placeholder="New tag…"
+                        disabled={saving}
+                        className="h-7 text-xs"
+                      />
+                      <button
+                        type="button"
+                        onClick={addNewTag}
+                        disabled={saving || newTag.trim() === ''}
+                        className="h-7 shrink-0 rounded-md bg-primary px-2 text-xs font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+                      >
+                        Add
+                      </button>
+                    </div>
+                    {availableTags.map((tag) => (
+                      <label
+                        key={tag}
+                        className="flex cursor-pointer items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-muted/50"
+                      >
+                        <input
+                          type="checkbox"
+                          checked={form.tags.includes(tag)}
+                          onChange={() => toggleTag(tag)}
+                        />
+                        {tag}
+                      </label>
+                    ))}
+                    {availableTags.length === 0 && (
+                      <p className="px-2 py-1.5 text-xs text-muted-foreground">
+                        No tags exist yet — type one above to create the first.
+                      </p>
+                    )}
+                  </div>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Pending relationships copied from the edit dialog's link flow. */}
+          <div className="flex flex-col gap-1.5 sm:col-span-2">
+            <span className="text-sm font-medium text-foreground">Relationships</span>
+            <div className="flex flex-wrap items-center gap-1.5">
+              {pendingRelationships.length === 0 ? (
+                <span className="text-sm text-muted-foreground">No relationships yet.</span>
+              ) : (
+                pendingRelationships.map((rel) => (
+                  <span
+                    key={rel.otherTaskId}
+                    className="inline-flex items-center gap-1 rounded-md border border-input bg-muted px-1.5 py-0.5 text-xs"
+                  >
+                    {relationshipLabel(rel.relationshipType)}: {rel.otherTaskName}
+                    <span
+                      role="button"
+                      aria-label={`Remove ${rel.otherTaskName}`}
+                      onClick={() => removeRelationship(rel.otherTaskId)}
+                      className="cursor-pointer px-0.5 text-muted-foreground hover:text-foreground"
+                    >
+                      ×
+                    </span>
+                  </span>
+                ))
+              )}
+            </div>
+          </div>
+
           <label className="flex flex-col gap-1.5 sm:col-span-2">
             <span className="text-sm font-medium text-foreground">Notes</span>
             <textarea
@@ -877,6 +1309,145 @@ function NewTaskDialog({
             className="h-9 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
           >
             {saving ? 'Creating…' : 'Create'}
+          </button>
+        </div>
+      </div>
+      {linkOpen && (
+        <NewTaskLinkDialog
+          onClose={() => setLinkOpen(false)}
+          onAdd={(otherTaskId, otherTaskName, relationshipType) => {
+            addRelationship(otherTaskId, otherTaskName, relationshipType);
+            setLinkOpen(false);
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+function NewTaskLinkDialog({
+  onClose,
+  onAdd,
+}: {
+  onClose: () => void;
+  onAdd: (otherTaskId: string, otherTaskName: string, relationshipType: string) => void;
+}) {
+  const [tasks, setTasks] = useState<LinkableTask[] | null>(null);
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
+  const [relationshipType, setRelationshipType] = useState('');
+  const [loading, setLoading] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    setLoading(true);
+    fetch('/api/tasks/linkable')
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<{ tasks: LinkableTask[] }>;
+      })
+      .then((data) => {
+        if (active) setTasks(data.tasks);
+      })
+      .catch((err) => {
+        if (active) setError(err instanceof Error ? err.message : 'Could not load tasks');
+      })
+      .finally(() => {
+        if (active) setLoading(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const addRelationship = () => {
+    if (selectedTaskId == null || relationshipType === '') return;
+    const selected = tasks?.find((task) => task.id === selectedTaskId);
+    if (selected == null) return;
+    onAdd(selected.id, selected.name, relationshipType);
+  };
+
+  return (
+    <div
+      className="fixed inset-0 z-[60] flex items-center justify-center bg-black/60 p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="Link other tasks"
+      onClick={(e) => {
+        e.stopPropagation();
+        onClose();
+      }}
+    >
+      <div
+        className="max-h-[80vh] w-full max-w-lg overflow-y-auto rounded-lg border border-border bg-background p-6 shadow-lg"
+        onClick={(e) => e.stopPropagation()}
+      >
+        <h3 className="text-lg font-semibold text-foreground">Link other tasks</h3>
+        <p className="mt-1 text-sm text-muted-foreground">
+          Choose a task for the new to-do, then choose the relationship direction.
+        </p>
+        {error != null && (
+          <div className="mt-3 rounded-md bg-destructive/10 p-3 text-destructive">{error}</div>
+        )}
+        {loading ? (
+          <p className="mt-4 text-sm text-muted-foreground">Loading tasks…</p>
+        ) : tasks == null ? null : tasks.length === 0 ? (
+          <p className="mt-4 text-sm text-muted-foreground">No other tasks are available to link.</p>
+        ) : (
+          <div className="mt-4 max-h-72 overflow-y-auto rounded-md border border-border">
+            {tasks.map((candidate) => (
+              <label
+                key={candidate.id}
+                className="flex cursor-pointer items-start gap-3 px-3 py-2 hover:bg-muted/50"
+              >
+                <input
+                  type="radio"
+                  name="new-task-link"
+                  checked={selectedTaskId === candidate.id}
+                  onChange={() => setSelectedTaskId(candidate.id)}
+                />
+                <span className="min-w-0 flex-1">
+                  <span className="block break-words text-sm font-medium text-foreground">{candidate.name}</span>
+                  <span className="block text-xs text-muted-foreground">
+                    Modified {formatDbTimestamp(candidate.modified_at)}
+                  </span>
+                </span>
+              </label>
+            ))}
+          </div>
+        )}
+        <label className="mt-4 flex flex-col gap-1.5">
+          <span className="text-sm font-medium text-foreground">Relationship type</span>
+          <select
+            value={relationshipType}
+            onChange={(e) => setRelationshipType(e.target.value)}
+            aria-label="Relationship type"
+            disabled={selectedTaskId == null}
+            className="h-9 rounded-md border border-input bg-background px-3 text-sm disabled:opacity-50"
+          >
+            <option value="">Select relationship…</option>
+            {RELATIONSHIP_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <div className="mt-5 flex items-center justify-end gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="h-9 rounded-md border border-input bg-background px-4 text-sm font-medium hover:bg-muted/50"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            onClick={addRelationship}
+            disabled={selectedTaskId == null || relationshipType === ''}
+            className="h-9 rounded-md bg-primary px-4 text-sm font-medium text-primary-foreground hover:bg-primary/90 disabled:opacity-50"
+          >
+            Add
           </button>
         </div>
       </div>
@@ -920,6 +1491,7 @@ function TaskEditDialog({
   const [saving, setSaving] = useState(false);
   const [dialogError, setDialogError] = useState<string | null>(null);
   const [linkOpen, setLinkOpen] = useState(false);
+  const [cloning, setCloning] = useState(false);
   const [relatedTasks, setRelatedTasks] = useState<RelatedTask[] | null>(null);
   const [relatedError, setRelatedError] = useState<string | null>(null);
   const [relationshipRevision, setRelationshipRevision] = useState(0);
@@ -1008,6 +1580,40 @@ function TaskEditDialog({
     else await openLinkedTask();
   };
 
+  // Clone creates a fresh task from the original (same name, list, priority,
+  // due date, and tags; notes stay empty; status Not Started), links the two
+  // with cloned_from/cloned_to, then swaps this dialog over to the clone.
+  const cloneTask = async () => {
+    if (saving || cloning) return;
+    setCloning(true);
+    setDialogError(null);
+    try {
+      const runClone = async () => {
+        const res = await fetch(`/api/tasks/${encodeURIComponent(task.id)}/clone`, { method: 'POST' });
+        if (!res.ok) {
+          const body = (await res.json().catch(() => null)) as { error?: string } | null;
+          throw new Error(body?.error ?? `Failed to clone task: ${res.statusText}`);
+        }
+        const data = (await res.json()) as { id: string };
+        const detailRes = await fetch(`/api/tasks/${encodeURIComponent(data.id)}/detail`);
+        if (!detailRes.ok) {
+          throw new Error(`The clone was created, but it could not be opened: ${detailRes.statusText}`);
+        }
+        const clone = (await detailRes.json()) as BoardTask;
+        onBoardRefresh();
+        onNavigate(clone);
+      };
+      // Save any pending edits first so the clone matches what the viewer
+      // sees in the dialog (same behavior as opening a related task).
+      if (hasChanges) await saveTask(runClone);
+      else await runClone();
+    } catch (err) {
+      setDialogError(err instanceof Error ? err.message : 'Failed to clone task');
+    } finally {
+      setCloning(false);
+    }
+  };
+
   const saveTask = async (afterSaved?: () => Promise<void>) => {
     if (!hasChanges && afterSaved == null) {
       onClose();
@@ -1072,14 +1678,24 @@ function TaskEditDialog({
       >
         <div className="flex items-center justify-between gap-3">
           <h3 className="text-lg font-semibold text-foreground">Edit Task</h3>
-          <button
-            type="button"
-            onClick={() => setLinkOpen(true)}
-            disabled={saving}
-            className="h-9 rounded-md border border-input bg-background px-3 text-sm font-medium hover:bg-muted/50 disabled:opacity-50"
-          >
-            Link other tasks
-          </button>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void cloneTask()}
+              disabled={saving || cloning}
+              className="h-9 rounded-md border border-input bg-background px-3 text-sm font-medium hover:bg-muted/50 disabled:opacity-50"
+            >
+              {cloning ? 'Cloning…' : 'Clone'}
+            </button>
+            <button
+              type="button"
+              onClick={() => setLinkOpen(true)}
+              disabled={saving || cloning}
+              className="h-9 rounded-md border border-input bg-background px-3 text-sm font-medium hover:bg-muted/50 disabled:opacity-50"
+            >
+              Link other tasks
+            </button>
+          </div>
         </div>
 
         {dialogError && (
@@ -1546,6 +2162,9 @@ export function BoardPage() {
   const [unsavedPreview, setUnsavedPreview] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [listManagerOpen, setListManagerOpen] = useState(false);
+  // Bumped when a view is saved so the board refetches even if the selected
+  // view name did not change — the board effect only re-runs on `selected`.
+  const [boardReloadKey, setBoardReloadKey] = useState(0);
 
   useEffect(() => {
     fetch('/api/whoami')
@@ -1594,7 +2213,7 @@ export function BoardPage() {
 
   useEffect(() => {
     loadBoard();
-  }, [loadBoard]);
+  }, [loadBoard, boardReloadKey]);
 
   const openTaskById = useCallback(async (id: string) => {
     setActionError(null);
@@ -1825,9 +2444,13 @@ export function BoardPage() {
           }}
           onSaved={(viewName) => {
             setUnsavedPreview(null);
-            void refreshViews(viewName).catch((err) =>
-              setLoadError(`Could not reload views: ${err instanceof Error ? err.message : String(err)}`),
-            );
+            void refreshViews(viewName)
+              .then(() => {
+                if (viewName === selected) setBoardReloadKey((key) => key + 1);
+              })
+              .catch((err) =>
+                setLoadError(`Could not reload views: ${err instanceof Error ? err.message : String(err)}`),
+              );
           }}
         />
       )}

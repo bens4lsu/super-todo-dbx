@@ -66,6 +66,14 @@ const VIEW_TIMEZONE = process.env.VIEW_TIMEZONE ?? 'America/Chicago';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
+const RELATIONSHIP_TYPES = ['subtask_of', 'parent_of', 'related_to', 'blocks', 'blocked_by'];
+const RELATIONSHIP_REVERSALS: Record<string, string> = {
+  subtask_of: 'parent_of',
+  parent_of: 'subtask_of',
+  related_to: 'related_to',
+  blocks: 'blocked_by',
+  blocked_by: 'blocks',
+};
 
 // --- Validation -------------------------------------------------------------
 
@@ -299,6 +307,7 @@ function validScalarValue(field: string, value: unknown): boolean {
       return typeof value === 'string' && UUID_RE.test(value);
     case 'notes':
     case 'name':
+    case 'tag':
       return typeof value === 'string';
     case 'due_date':
       return isDateValue(value);
@@ -318,6 +327,8 @@ function scalarValueMessage(field: string): string {
     case 'notes':
     case 'name':
       return 'value must be a text string';
+    case 'tag':
+      return 'value must be a tag name string';
     case 'due_date':
       return 'value must be {type:"absolute",date:"YYYY-MM-DD"} or {type:"relative",anchor,offset}';
     case 'completed_timestamp':
@@ -792,7 +803,7 @@ const DENIED_MESSAGES: Record<string, string> = {
 };
 
 interface ViewRow {
-  id: string;
+  view_id: string;
   view_name: string;
   description: string | null;
   instructions: string;
@@ -928,12 +939,14 @@ async function evaluateViewInstructions(
           ? null
           : String(r.created_by_id)
         : String(r.created_by_name),
+    created_at: r.created_at == null ? null : String(r.created_at),
     updated_by:
       r.updated_by_name == null
         ? r.updated_by_id == null
           ? null
           : String(r.updated_by_id)
         : String(r.updated_by_name),
+    updated_at: r.updated_at == null ? null : String(r.updated_at),
     completed_by:
       r.completed_by_name == null
         ? r.completed_by_id == null
@@ -1044,7 +1057,7 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
               ? { errors: [{ path: '$', message: 'instructions is not valid strict JSON' }] }
               : validateInstructions(parsed);
           return {
-            view_id: viewRow.id,
+            view_id: viewRow.view_id,
             view_name: viewRow.view_name,
             description: viewRow.description,
             instructions: parsed,
@@ -1535,6 +1548,50 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
         }
         const statusLabel = String(statusCheck.rows[0].status);
         const completing = statusLabel === 'Complete' || statusLabel === 'Completed' || statusLabel === 'Canceled';
+        // Relationships staged in the new-task dialog. The client dedupes by
+        // otherTaskId, but the server dedupes again so a hand-written request
+        // cannot insert the same pair twice. Everything is validated and
+        // checked for visibility BEFORE the task is created, so a bad entry
+        // fails the whole request without leaving an orphaned task behind.
+        const uniqueRelationships: { otherTaskId: string; relationshipType: string }[] = [];
+        if (Array.isArray(body.relationships) && (body.relationships as unknown[]).length > 0) {
+          const rawRelationships = (body.relationships as Record<string, unknown>[])
+            .map((rel) => ({
+              otherTaskId: typeof rel.otherTaskId === 'string' ? rel.otherTaskId : '',
+              relationshipType: typeof rel.relationshipType === 'string' ? rel.relationshipType : '',
+            }))
+            .filter((rel) => rel.otherTaskId !== '' && rel.relationshipType !== '');
+          for (const rel of [...new Map(rawRelationships.map((r) => [r.otherTaskId, r])).values()]) {
+            if (!UUID_RE.test(rel.otherTaskId) || !RELATIONSHIP_TYPES.includes(rel.relationshipType)) {
+              res.status(400).json({ error: 'Each relationship needs a valid task and relationship type.' });
+              return;
+            }
+            uniqueRelationships.push(rel);
+          }
+          if (uniqueRelationships.length > 0) {
+            const otherTaskIds = uniqueRelationships.map((rel) => rel.otherTaskId);
+            const visibleCheck = await appkit.lakebase.query(
+              `WITH visible_tasks AS (
+                   SELECT task_id FROM user_tasks WHERE user_id = $1::uuid
+                   UNION
+                   SELECT vt.task_id
+                     FROM vessel_tasks vt
+                     JOIN user_vessels uv ON uv.vessel_id = vt.vessel_id
+                    WHERE uv.user_id = $1::uuid
+                 )
+               SELECT t.id::text AS id
+                 FROM tasks t
+                 JOIN visible_tasks vt ON vt.task_id = t.id
+                WHERE t.id::text = ANY($2::text[])`,
+              [viewer.userId, otherTaskIds],
+            );
+            const visibleIds = new Set(visibleCheck.rows.map((r) => String(r.id)));
+            if (uniqueRelationships.some((rel) => !visibleIds.has(rel.otherTaskId))) {
+              res.status(404).json({ error: 'One or more linked tasks are not available to your user.' });
+              return;
+            }
+          }
+        }
         const created = await appkit.lakebase.query(
           `INSERT INTO tasks
              (name, notes, list_id, due_date, status, priority, create_by, create_timestamp,
@@ -1562,6 +1619,20 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
               [String(assignment.rows[0].id), tags],
             );
           }
+        }
+        // Insert both directions of each staged relationship now that the
+        // new task id exists. Validation and visibility checks already ran
+        // above, before the task was created.
+        for (const rel of uniqueRelationships) {
+          await appkit.lakebase.query(
+            `INSERT INTO task_relationships
+               (id, source_task_id, target_task_id, relation_type)
+             SELECT * FROM (VALUES
+               (gen_random_uuid(), $1::uuid, $2::uuid, $3::task_relation_type),
+               (gen_random_uuid(), $2::uuid, $1::uuid, $4::task_relation_type)
+             ) AS rows(id, source_task_id, target_task_id, relation_type)`,
+            [id, rel.otherTaskId, rel.relationshipType, RELATIONSHIP_REVERSALS[rel.relationshipType]],
+          );
         }
         res.status(201).json({ id, created: true });
       } catch (err) {
@@ -1738,6 +1809,42 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
       }
     });
 
+    // Task candidates for the new-task dialog: every task the viewer can see,
+    // ordered most recently modified first. There is no current task yet to
+    // exclude, so this variant has no id parameter.
+    app.get('/api/tasks/linkable', async (req: Request, res: Response) => {
+      try {
+        const viewer = await resolveViewer(appkit, req);
+        if (viewer.status !== 'ok') {
+          res.status(403).json({ error: DENIED_MESSAGES[viewer.status] });
+          return;
+        }
+        const result = await appkit.lakebase.query(
+          `SELECT t.id::text AS id,
+                  t.name,
+                  t.change_timestamp::text AS modified_at
+             FROM tasks t
+            WHERE EXISTS (SELECT 1 FROM user_tasks ut
+                            WHERE ut.user_id = $1::uuid AND ut.task_id = t.id)
+               OR EXISTS (SELECT 1 FROM vessel_tasks vt
+                            JOIN user_vessels uv ON uv.vessel_id = vt.vessel_id
+                           WHERE uv.user_id = $1::uuid AND vt.task_id = t.id)
+            ORDER BY t.change_timestamp DESC, t.name ASC, t.id`,
+          [viewer.userId],
+        );
+        res.json({
+          tasks: result.rows.map((r) => ({
+            id: String(r.id),
+            name: String(r.name),
+            modified_at: r.modified_at == null ? null : String(r.modified_at),
+          })),
+        });
+      } catch (err) {
+        console.error('[todo] failed to load linkable tasks:', err);
+        res.status(500).json({ error: errorMessage(err) });
+      }
+    });
+
     // Task candidates for linking: tasks assigned to the viewer or tasks on
     // any vessel associated with the viewer through user_vessels. Excludes the
     // task being edited and orders the picker by most recently modified first.
@@ -1801,6 +1908,8 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
                     WHEN 'related_to' THEN 'Related to'
                     WHEN 'blocks' THEN 'Blocks'
                     WHEN 'blocked_by' THEN 'Blocked by'
+                    WHEN 'cloned_from' THEN 'Cloned from'
+                    WHEN 'cloned_to' THEN 'Cloned to'
                   END AS relationship
              FROM task_relationships tr
              JOIN tasks o ON o.id = tr.target_task_id
@@ -1942,6 +2051,104 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
         });
       } catch (err) {
         console.error('[todo] failed to load task detail:', err);
+        res.status(500).json({ error: errorMessage(err) });
+      }
+    });
+
+    // Clone a task: same list, priority, due date, and the viewer's
+    // tags, but the name gets a " (Clone)" suffix (never stacked) so the
+    // two tasks are not confused. Notes stay empty and the status defaults
+    // to "Not Started".
+    // The original and the clone are linked with cloned_to / cloned_from
+    // relationship rows in both directions.
+    app.post('/api/tasks/:id/clone', async (req: Request, res: Response) => {
+      try {
+        const viewer = await resolveViewer(appkit, req);
+        if (viewer.status !== 'ok') {
+          res.status(403).json({ error: DENIED_MESSAGES[viewer.status] });
+          return;
+        }
+        const id = String(req.params.id ?? '');
+        if (!UUID_RE.test(id)) {
+          res.status(400).json({ error: 'A valid task id is required.' });
+          return;
+        }
+        // The source must be visible to the viewer (their own tasks or tasks
+        // on their vessels), matching the scope of the linkable-task list.
+        const source = await appkit.lakebase.query(
+          `SELECT t.name,
+                  t.list_id::text AS list_id,
+                  t.priority::text AS priority_id,
+                  t.due_date::text AS due_date,
+                  COALESCE((SELECT array_agg(utt.tag ORDER BY utt.tag)
+                              FROM user_tasks utg
+                              JOIN user_task_tags utt ON utt.user_task_id = utg.id
+                             WHERE utg.user_id = $1::uuid AND utg.task_id = t.id), '{}') AS tags
+             FROM tasks t
+            WHERE t.id::text = $2
+              AND (EXISTS (SELECT 1 FROM user_tasks ut
+                             WHERE ut.user_id = $1::uuid AND ut.task_id = t.id)
+                   OR EXISTS (SELECT 1 FROM vessel_tasks vt
+                                JOIN user_vessels uv ON uv.vessel_id = vt.vessel_id
+                               WHERE uv.user_id = $1::uuid AND vt.task_id = t.id))`,
+          [viewer.userId, id],
+        );
+        if (source.rows.length === 0) {
+          res.status(404).json({ error: 'This task is not available to your user.' });
+          return;
+        }
+        const sourceRow = source.rows[0];
+        const statusResult = await appkit.lakebase.query(
+          `SELECT id::text AS id FROM task_statuses WHERE status = 'Not Started' LIMIT 1`,
+        );
+        if (statusResult.rows.length === 0) {
+          res.status(500).json({ error: 'A "Not Started" status is not configured.' });
+          return;
+        }
+        const tags = Array.isArray(sourceRow.tags) ? sourceRow.tags.map(String) : [];
+        // Suffix the clone's name so it is not confused with the original;
+        // cloning a clone replaces the existing suffix instead of stacking one.
+        const cloneName = `${String(sourceRow.name).replace(/\s*\(Clone\)$/i, '').trimEnd()} (Clone)`;
+        const created = await appkit.lakebase.query(
+          `INSERT INTO tasks
+             (name, notes, list_id, due_date, status, priority, create_by, create_timestamp,
+              update_by, change_timestamp, completed_timestamp, closed_by)
+           VALUES ($1, NULL, $2::uuid, $3::date, $4::uuid, $5::uuid, $6::uuid, now(),
+                   $6::uuid, now(), NULL, NULL)
+           RETURNING id::text AS id`,
+          [
+            cloneName,
+            sourceRow.list_id == null ? null : String(sourceRow.list_id),
+            sourceRow.due_date == null ? null : String(sourceRow.due_date),
+            String(statusResult.rows[0].id),
+            sourceRow.priority_id == null ? null : String(sourceRow.priority_id),
+            viewer.userId,
+          ],
+        );
+        const newId = String(created.rows[0].id);
+        const assignment = await appkit.lakebase.query(
+          'INSERT INTO user_tasks (id, user_id, task_id) VALUES (gen_random_uuid(), $1::uuid, $2::uuid) RETURNING id::text AS id',
+          [viewer.userId, newId],
+        );
+        if (tags.length > 0) {
+          await appkit.lakebase.query(
+            `INSERT INTO user_task_tags (id, user_task_id, tag)
+             SELECT gen_random_uuid(), $1::uuid, unnest($2::text[])`,
+            [String(assignment.rows[0].id), tags],
+          );
+        }
+        await appkit.lakebase.query(
+          `INSERT INTO task_relationships
+             (id, source_task_id, target_task_id, relation_type)
+           SELECT * FROM (VALUES
+             (gen_random_uuid(), $1::uuid, $2::uuid, 'cloned_to'::task_relation_type),
+             (gen_random_uuid(), $2::uuid, $1::uuid, 'cloned_from'::task_relation_type)
+           ) AS rows(id, source_task_id, target_task_id, relation_type)`,
+          [id, newId],
+        );
+        res.status(201).json({ id: newId, cloned: true });
+      } catch (err) {
+        console.error('[todo] failed to clone task:', err);
         res.status(500).json({ error: errorMessage(err) });
       }
     });
