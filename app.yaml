@@ -1,0 +1,6 @@
+command: ['pnpm', 'run', 'start']
+env:
+  # Lakebase endpoint injected from the "postgres" app resource (the
+  # ships-log production branch — the same database the mainsail app uses).
+  - name: LAKEBASE_ENDPOINT
+    valueFrom: postgres
