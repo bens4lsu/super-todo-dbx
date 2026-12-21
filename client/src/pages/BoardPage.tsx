@@ -1162,15 +1162,31 @@ function NewTaskDialog({
               ))}
             </select>
           </label>
-          <label className="flex flex-col gap-1.5">
+          {/* Native date input + Clear, same as the edit dialog — the field
+              starts empty instead of defaulting to today's date. */}
+          <div className="flex flex-col gap-1.5">
             <span className="text-sm font-medium text-foreground">Due date</span>
-            <Input
-              type="date"
-              value={form.dueDate}
-              onChange={(e) => setForm({ ...form, dueDate: e.target.value })}
-              disabled={saving}
-            />
-          </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={form.dueDate}
+                onChange={(e) => setForm({ ...form, dueDate: e.target.value })}
+                disabled={saving}
+                aria-label="Due date"
+                className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-sm"
+              />
+              {form.dueDate !== '' && (
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, dueDate: '' })}
+                  disabled={saving}
+                  className="h-9 shrink-0 rounded-md border border-input bg-background px-3 text-sm text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
 
           {/* Tags multi-select copied from the edit dialog. */}
           <div className="flex flex-col gap-1.5 sm:col-span-2">
@@ -1762,15 +1778,33 @@ function TaskEditDialog({
               ))}
             </select>
           </label>
-          <label className="flex flex-col gap-1.5">
+          {/* Native date input: AppKit's Input renders an empty date value as
+              today's date and offers no way to clear it. The native control
+              stays empty when the task has no due date, and the Clear button
+              removes a set date (the server stores an empty due date as NULL). */}
+          <div className="flex flex-col gap-1.5">
             <span className="text-sm font-medium text-foreground">Due date</span>
-            <Input
-              type="date"
-              value={form.dueDate}
-              onChange={(e) => setForm({ ...form, dueDate: e.target.value })}
-              disabled={saving}
-            />
-          </label>
+            <div className="flex items-center gap-2">
+              <input
+                type="date"
+                value={form.dueDate}
+                onChange={(e) => setForm({ ...form, dueDate: e.target.value })}
+                disabled={saving}
+                aria-label="Due date"
+                className="h-9 min-w-0 flex-1 rounded-md border border-input bg-background px-3 text-sm"
+              />
+              {form.dueDate !== '' && (
+                <button
+                  type="button"
+                  onClick={() => setForm({ ...form, dueDate: '' })}
+                  disabled={saving}
+                  className="h-9 shrink-0 rounded-md border border-input bg-background px-3 text-sm text-muted-foreground hover:bg-muted/50 hover:text-foreground disabled:opacity-50"
+                >
+                  Clear
+                </button>
+              )}
+            </div>
+          </div>
 
           {/* Tags multi-select: selected values show as tiny chips inside
               the dropdown control itself (mainsail maintenance-dialog
@@ -2215,6 +2249,20 @@ export function BoardPage() {
     loadBoard();
   }, [loadBoard, boardReloadKey]);
 
+  // Re-fetches lookup data (lists, statuses, priorities, tag vocabulary).
+  // The mount effect loads it once, but creating/saving/deleting a task can
+  // introduce or orphan tag values, so those flows refresh it too —
+  // otherwise a tag created with one task is missing from the next dialog.
+  const loadReference = useCallback(() => {
+    fetch('/api/reference')
+      .then((res) => {
+        if (!res.ok) throw new Error(`HTTP ${res.status}`);
+        return res.json() as Promise<ReferenceData>;
+      })
+      .then(setReference)
+      .catch(() => setReference(null));
+  }, []);
+
   const openTaskById = useCallback(async (id: string) => {
     setActionError(null);
     try {
@@ -2403,13 +2451,7 @@ export function BoardPage() {
         <ListManager
           onClose={() => setListManagerOpen(false)}
           onChanged={() => {
-            fetch('/api/reference')
-              .then((res) => {
-                if (!res.ok) throw new Error(`HTTP ${res.status}`);
-                return res.json() as Promise<ReferenceData>;
-              })
-              .then(setReference)
-              .catch(() => setReference(null));
+            loadReference();
             loadBoard();
           }}
         />
@@ -2421,6 +2463,7 @@ export function BoardPage() {
           onClose={() => setCreatingTask(false)}
           onCreated={() => {
             setCreatingTask(false);
+            loadReference();
             loadBoard();
           }}
         />
@@ -2463,11 +2506,13 @@ export function BoardPage() {
           onClose={() => setEditingTask(null)}
           onSaved={() => {
             setEditingTask(null);
+            loadReference();
             loadBoard();
           }}
           onNavigate={setEditingTask}
           onDeleted={() => {
             setEditingTask(null);
+            loadReference();
             loadBoard();
           }}
           onBoardRefresh={loadBoard}
