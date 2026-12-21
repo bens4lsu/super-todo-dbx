@@ -428,14 +428,57 @@ function isTaskComplete(task: BoardTask): boolean {
 
 function ListTaskRow({
   task,
+  groupBy,
   onOpen,
   onComplete,
 }: {
   task: BoardTask;
+  groupBy: string;
   onOpen: (task: BoardTask) => void;
   onComplete: (task: BoardTask) => Promise<void>;
 }) {
   const done = isTaskComplete(task);
+  const overdue =
+    task.due_date != null && task.completed_timestamp == null && task.due_date < new Date().toISOString().slice(0, 10);
+
+  // Same grouping-awareness as the kanban card: when the view groups by a
+  // field, the section header already carries that value — hide its chip.
+  const showList = groupBy !== 'list';
+  const showPriority = groupBy !== 'priority';
+  const showStatus = groupBy !== 'status';
+  const showTags = groupBy !== 'tag';
+
+  // Kanban-style chips rendered inline with the task text.
+  const chips: ReactNode[] = [];
+  if (showList && (task.display_list_name ?? task.list_name) != null) {
+    chips.push(
+      <Chip key="list" className={listChipClass(task.list_color)}>
+        {task.display_list_name ?? task.list_name}
+      </Chip>,
+    );
+  }
+  if (showPriority && task.priority_label != null) {
+    chips.push(<Chip key="priority" className={PRIORITY_CHIP_CLASSES[task.priority_label]}>{task.priority_label}</Chip>);
+  }
+  if (showStatus && task.status_label != null) {
+    chips.push(<Chip key="status" className={STATUS_CHIP_CLASSES[task.status_label]}>{task.status_label}</Chip>);
+  }
+  if (task.due_date != null) {
+    chips.push(
+      <Chip key="due" className={overdue ? 'bg-destructive/15 text-destructive border-destructive/30' : undefined}>
+        Due {task.due_date}
+      </Chip>,
+    );
+  }
+  if (task.completed_timestamp != null) {
+    chips.push(<Chip key="done" className="bg-success/15 text-success border-success/30">Done</Chip>);
+  }
+  if (showTags) {
+    task.tags.forEach((tag) => chips.push(<TagChip key={`tag-${tag}`}>{tag}</TagChip>));
+  }
+  if (!task.from_filter) {
+    chips.push(<Chip key="subtask" className="border-dashed">↳ subtask</Chip>);
+  }
   return (
     <div className="flex items-center gap-3 rounded-lg border border-border bg-card px-3 py-2 hover:bg-muted/40">
       <input
@@ -449,10 +492,13 @@ function ListTaskRow({
       />
       <button
         type="button"
-        className="flex-1 min-w-0 text-left text-sm font-medium text-foreground hover:underline"
+        className="flex-1 min-w-0 text-left text-sm font-medium text-foreground"
         onClick={() => onOpen(task)}
       >
-        <span className={done ? 'text-muted-foreground line-through' : undefined}>{task.name}</span>
+        <span className={`hover:underline ${done ? 'text-muted-foreground line-through' : ''}`}>{task.name}</span>
+        {chips.length > 0 && (
+          <span className="ml-2 inline-flex flex-wrap items-center gap-1.5 align-middle">{chips}</span>
+        )}
       </button>
       {task.vessel_list_names.length > 0 && (
         <span
@@ -485,7 +531,7 @@ function ListBoard({
   // labeled section headers without changing that sort inside each section.
   const renderTasks = (tasks: BoardTask[]) =>
     tasks.map((task) => (
-      <ListTaskRow key={task.id} task={task} onOpen={onOpen} onComplete={onComplete} />
+      <ListTaskRow key={task.id} task={task} groupBy={board.group_by} onOpen={onOpen} onComplete={onComplete} />
     ));
   if (board.group_by === 'none') {
     return <div className="flex flex-col gap-2 max-w-2xl">{renderTasks(board.tasks)}</div>;
