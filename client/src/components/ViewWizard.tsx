@@ -397,6 +397,46 @@ export function ViewWizard({
     }
   };
 
+  // Saves the current wizard state as a NEW private view instead of updating
+  // the loaded one — the "tweak, then save as another view" flow. When the
+  // name field still matches the loaded view's name, it gets the copy suffix
+  // (the same "(my copy)" convention the wizard prefills for global views),
+  // with any existing copy suffix stripped first so suffixes never stack.
+  // An edited name is kept exactly as typed. view_name caps at 70 characters.
+  const saveAsCopy = async () => {
+    let name = viewName.trim();
+    if (source != null && name === source.view_name.trim()) {
+      const base = source.view_name.replace(/\s*\((my copy|Copy)\)$/i, '').trimEnd();
+      name = `${base.slice(0, 70 - ' (my copy)'.length).trimEnd()} (my copy)`;
+    }
+    if (name === '') {
+      setError('View name is required.');
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    setValidationErrors([]);
+    try {
+      const { status, body } = await handleResponse(
+        await fetch('/api/views', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ view_name: name, description, instructions }),
+        }),
+      );
+      if (status >= 400) {
+        const record = body as Record<string, unknown>;
+        if (Array.isArray(record.errors)) setValidationErrors(record.errors as { path: string; message: string }[]);
+        setError(String(record.error ?? `Save failed with HTTP ${status}.`));
+        return;
+      }
+      onSaved(name);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
   // Deletes the currently-loaded private view after an explicit confirm.
   // Global views (and brand-new unsaved views) never show the Delete button.
   const removeView = async () => {
@@ -788,6 +828,9 @@ export function ViewWizard({
           </div>
           <div className="flex gap-2">
             <button type="button" className={`${buttonClass} border border-border text-foreground hover:bg-muted`} disabled={busy} onClick={applyWithoutSaving}>Apply without saving</button>
+            {source != null && (
+              <button type="button" className={`${buttonClass} border border-border text-foreground hover:bg-muted`} disabled={busy} onClick={saveAsCopy}>Save as copy</button>
+            )}
             <button type="button" className={`${buttonClass} bg-primary text-primary-foreground hover:bg-primary/90`} disabled={busy || viewName.trim() === ''} onClick={save}>Save</button>
           </div>
         </div>

@@ -115,23 +115,6 @@ export function ListManager({
     }
   };
 
-  const copyList = async (list: ManagedList) => {
-    setSaving(true);
-    setError(null);
-    try {
-      const res = await fetch(`/api/lists/${encodeURIComponent(list.mapping_id)}/copy`, {
-        method: 'POST',
-      });
-      if (!res.ok) throw new Error(await readError(res));
-      await refreshLists();
-      onChanged();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to copy list');
-    } finally {
-      setSaving(false);
-    }
-  };
-
   return (
     <div
       className="fixed inset-0 z-[70] flex items-center justify-center bg-black/60 p-4"
@@ -238,19 +221,9 @@ export function ListManager({
                       </button>
                     </>
                   ) : (
-                    <>
-                      <button type="button" onClick={() => startEdit(list)} className={buttonClass}>
-                        Edit
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => copyList(list)}
-                        disabled={saving}
-                        className={buttonClass}
-                      >
-                        Copy
-                      </button>
-                    </>
+                    <button type="button" onClick={() => startEdit(list)} className={buttonClass}>
+                      Edit
+                    </button>
                   )}
                   <button
                     type="button"
