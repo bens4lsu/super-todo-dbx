@@ -277,12 +277,14 @@ export function ViewWizard({
   onClose,
   onApply,
   onSaved,
+  onDeleted,
 }: {
   source: ViewWizardSource | null;
   reference: FilterReference | null;
   onClose: () => void;
   onApply: (response: unknown) => void;
   onSaved: (viewName: string) => void;
+  onDeleted: () => void;
 }) {
   const original = source?.instructions;
   const originalObject =
@@ -389,6 +391,33 @@ export function ViewWizard({
         return;
       }
       onSaved(viewName);
+      onClose();
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // Deletes the currently-loaded private view after an explicit confirm.
+  // Global views (and brand-new unsaved views) never show the Delete button.
+  const removeView = async () => {
+    if (source == null || source.is_global) return;
+    const confirmed = window.confirm(
+      `Delete the view “${source.view_name}”? The saved view will be removed for your account.`,
+    );
+    if (!confirmed) return;
+    setBusy(true);
+    setError(null);
+    setValidationErrors([]);
+    try {
+      const { status, body } = await handleResponse(
+        await fetch(`/api/views/${encodeURIComponent(source.view_id)}`, { method: 'DELETE' }),
+      );
+      if (status >= 400) {
+        const record = body as Record<string, unknown>;
+        setError(String(record.error ?? `Delete failed with HTTP ${status}.`));
+        return;
+      }
+      onDeleted();
       onClose();
     } finally {
       setBusy(false);
@@ -746,6 +775,16 @@ export function ViewWizard({
           <div className="flex gap-2">
             <button type="button" className={`${buttonClass} border border-border text-foreground hover:bg-muted`} disabled={step === 1} onClick={() => setStep(step - 1)}>Back</button>
             <button type="button" className={`${buttonClass} border border-border text-foreground hover:bg-muted`} disabled={step === 3} onClick={() => setStep(step + 1)}>Next</button>
+            {source != null && !source.is_global && (
+              <button
+                type="button"
+                className={`${buttonClass} border border-destructive/40 text-destructive hover:bg-destructive/10`}
+                disabled={busy}
+                onClick={removeView}
+              >
+                Delete
+              </button>
+            )}
           </div>
           <div className="flex gap-2">
             <button type="button" className={`${buttonClass} border border-border text-foreground hover:bg-muted`} disabled={busy} onClick={applyWithoutSaving}>Apply without saving</button>

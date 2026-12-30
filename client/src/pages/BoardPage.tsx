@@ -2541,6 +2541,23 @@ export function BoardPage() {
                 setLoadError(`Could not reload views: ${err instanceof Error ? err.message : String(err)}`),
               );
           }}
+          onDeleted={() => {
+            setUnsavedPreview(null);
+            const fallback = (views ?? []).find((v) => v.view_id !== wizardSource?.view_id) ?? null;
+            void refreshViews(fallback != null ? fallback.view_name : undefined)
+              .then(() => {
+                if (fallback != null) {
+                  setBoardReloadKey((key) => key + 1);
+                } else {
+                  setSelected(null);
+                  setBoard(null);
+                  setInvalid(null);
+                }
+              })
+              .catch((err) =>
+                setLoadError(`Could not reload views: ${err instanceof Error ? err.message : String(err)}`),
+              );
+          }}
         />
       )}
 

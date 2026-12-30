@@ -771,6 +771,12 @@ function errorMessage(err: unknown): string {
       'A Lakebase project owner must grant it access to the branch (Branch Overview → access settings).'
     );
   }
+  if (/permission denied for table/i.test(message)) {
+    return (
+      'The app service principal lacks the required privilege on that table. ' +
+      'A Lakebase project owner must grant it the needed table privilege (for example, DELETE on user_task_views and task_view_configs).'
+    );
+  }
   return message;
 }
 
@@ -1259,6 +1265,47 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
       }
     });
 
+    // Delete one of the current user's private views: removes the
+    // user_task_views assignment rows, then the task_view_configs row.
+    // Global views are shared definitions and are never deletable here.
+    app.delete('/api/views/:viewId', async (req: Request, res: Response) => {
+      try {
+        const viewer = await resolveViewer(appkit, req);
+        if (viewer.status !== 'ok') {
+          res.status(403).json({ error: DENIED_MESSAGES[viewer.status] });
+          return;
+        }
+        const viewId = String(req.params.viewId ?? '');
+        if (!UUID_RE.test(viewId)) {
+          res.status(400).json({ error: 'A valid view id is required.' });
+          return;
+        }
+        const ownership = await appkit.lakebase.query(
+          `SELECT vc.is_global
+             FROM task_view_configs vc
+            WHERE vc.id::text = $1
+              AND EXISTS (SELECT 1 FROM user_task_views utv
+                            WHERE utv.task_view_config_id = vc.id
+                              AND utv.user_id = $2::uuid)`,
+          [viewId, viewer.userId],
+        );
+        if (ownership.rows.length === 0) {
+          res.status(404).json({ error: 'View not found or not owned by your account.' });
+          return;
+        }
+        if (Boolean(ownership.rows[0].is_global)) {
+          res.status(403).json({ error: 'Global views cannot be deleted.' });
+          return;
+        }
+        await appkit.lakebase.query('DELETE FROM user_task_views WHERE task_view_config_id = $1::uuid', [viewId]);
+        await appkit.lakebase.query('DELETE FROM task_view_configs WHERE id::text = $1', [viewId]);
+        res.json({ view_id: viewId, deleted: true });
+      } catch (err) {
+        console.error('[todo] failed to delete view:', err);
+        res.status(500).json({ error: errorMessage(err) });
+      }
+    });
+
     // Reference data for the task edit dialog: lists, statuses, priorities,
     // and the viewer's own tag vocabulary.
     app.get('/api/reference', async (req: Request, res: Response) => {
@@ -1445,6 +1492,144 @@ export function setupTodoRoutes(appkit: AppKitWithLakebase): void {
         res.json({ mapping_id: mappingId, updated: true });
       } catch (err) {
         console.error('[todo] failed to update list:', err);
+        res.status(500).json({ error: errorMessage(err) });
+      }
+    });
+
+    // Copy one of the viewer's lists: a new task_lists row named
+    // "<original> (Copy)" (never stacked), a fresh active user_task_lists
+    // mapping, and copies of the viewer's tasks in that list. Copied tasks
+    // keep their name, notes, priority, due date, and the viewer's tags, but
+    // start at "Not Started" with no completion stamps. Relationships
+    // between tasks inside the list (subtasks, links) carry over to their
+    // copies; links to tasks outside the list stay with the originals.
+    app.post('/api/lists/:mappingId/copy', async (req: Request, res: Response) => {
+      try {
+        const viewer = await resolveViewer(appkit, req);
+        if (viewer.status !== 'ok') {
+          res.status(403).json({ error: DENIED_MESSAGES[viewer.status] });
+          return;
+        }
+        const mappingId = String(req.params.mappingId ?? '');
+        if (!UUID_RE.test(mappingId)) {
+          res.status(400).json({ error: 'A valid list mapping id is required.' });
+          return;
+        }
+        const source = await appkit.lakebase.query(
+          `SELECT utl.id::text AS mapping_id,
+                  utl.task_list_id::text AS list_id,
+                  utl.is_active,
+                  l.list_name,
+                  l.color
+             FROM user_task_lists utl
+             JOIN task_lists l ON l.id = utl.task_list_id
+            WHERE utl.user_id = $1::uuid AND utl.id = $2::uuid`,
+          [viewer.userId, mappingId],
+        );
+        if (source.rows.length === 0) {
+          res.status(404).json({ error: 'List not found for your user.' });
+          return;
+        }
+        const sourceRow = source.rows[0];
+        // Suffix the copy's name so it is not confused with the original;
+        // copying a copy replaces the existing suffix instead of stacking
+        // one. The 100-character limit from create/update applies too.
+        const baseName = String(sourceRow.list_name).replace(/\s*\(Copy\)$/i, '').trimEnd();
+        let copyName = `${baseName} (Copy)`;
+        if (copyName.length > 100) {
+          copyName = `${baseName.slice(0, 100 - ' (Copy)'.length).trimEnd()} (Copy)`;
+        }
+        const statusResult = await appkit.lakebase.query(
+          `SELECT id::text AS id FROM task_statuses WHERE status = 'Not Started' LIMIT 1`,
+        );
+        if (statusResult.rows.length === 0) {
+          res.status(500).json({ error: 'A "Not Started" status is not configured.' });
+          return;
+        }
+        const notStartedId = String(statusResult.rows[0].id);
+        const copy = await appkit.lakebase.query(
+          'INSERT INTO task_lists (list_name, color) VALUES ($1, $2) RETURNING id::text AS list_id',
+          [copyName, sourceRow.color == null ? null : String(sourceRow.color)],
+        );
+        const newListId = String(copy.rows[0].list_id);
+        await appkit.lakebase.query(
+          'INSERT INTO user_task_lists (user_id, task_list_id, is_active) VALUES ($1::uuid, $2::uuid, true)',
+          [viewer.userId, newListId],
+        );
+        const tasks = await appkit.lakebase.query(
+          `SELECT t.id::text AS id,
+                  t.name,
+                  t.notes,
+                  t.due_date::text AS due_date,
+                  t.priority::text AS priority_id,
+                  COALESCE((SELECT array_agg(utt.tag ORDER BY utt.tag)
+                              FROM user_tasks utg
+                              JOIN user_task_tags utt ON utt.user_task_id = utg.id
+                             WHERE utg.user_id = $1::uuid AND utg.task_id = t.id), '{}') AS tags
+             FROM tasks t
+            WHERE t.list_id = $2::uuid
+              AND EXISTS (SELECT 1 FROM user_tasks ut
+                             WHERE ut.user_id = $1::uuid AND ut.task_id = t.id)
+            ORDER BY t.create_timestamp, t.name, t.id`,
+          [viewer.userId, String(sourceRow.list_id)],
+        );
+        const oldIds: string[] = [];
+        const newIds: string[] = [];
+        for (const row of tasks.rows) {
+          const created = await appkit.lakebase.query(
+            `INSERT INTO tasks
+               (name, notes, list_id, due_date, status, priority, create_by, create_timestamp,
+                update_by, change_timestamp, completed_timestamp, closed_by)
+             VALUES ($1, $2, $3::uuid, $4::date, $5::uuid, $6::uuid, $7::uuid, now(),
+                     $7::uuid, now(), NULL, NULL)
+             RETURNING id::text AS id`,
+            [
+              String(row.name),
+              row.notes == null ? null : String(row.notes),
+              newListId,
+              row.due_date == null ? null : String(row.due_date),
+              notStartedId,
+              row.priority_id == null ? null : String(row.priority_id),
+              viewer.userId,
+            ],
+          );
+          const newTaskId = String(created.rows[0].id);
+          const assignment = await appkit.lakebase.query(
+            'INSERT INTO user_tasks (id, user_id, task_id) VALUES (gen_random_uuid(), $1::uuid, $2::uuid) RETURNING id::text AS id',
+            [viewer.userId, newTaskId],
+          );
+          const tags = Array.isArray(row.tags) ? row.tags.map(String) : [];
+          if (tags.length > 0) {
+            await appkit.lakebase.query(
+              `INSERT INTO user_task_tags (id, user_task_id, tag)
+               SELECT gen_random_uuid(), $1::uuid, unnest($2::text[])`,
+              [String(assignment.rows[0].id), tags],
+            );
+          }
+          oldIds.push(String(row.id));
+          newIds.push(newTaskId);
+        }
+        if (oldIds.length > 0) {
+          await appkit.lakebase.query(
+            `INSERT INTO task_relationships (id, source_task_id, target_task_id, relation_type)
+             SELECT gen_random_uuid(), m1.new_id::uuid, m2.new_id::uuid, tr.relation_type
+               FROM task_relationships tr
+               JOIN (SELECT * FROM unnest($1::text[], $2::uuid[]) AS t(old_id, new_id)) m1
+                 ON m1.old_id = tr.source_task_id::text
+               JOIN (SELECT * FROM unnest($1::text[], $2::uuid[]) AS t(old_id, new_id)) m2
+                 ON m2.old_id = tr.target_task_id::text`,
+            [oldIds, newIds],
+          );
+        }
+        res.status(201).json({
+          mapping_id: mappingId,
+          list_id: newListId,
+          list_name: copyName,
+          copied_tasks: newIds.length,
+          copied: true,
+        });
+      } catch (err) {
+        console.error('[todo] failed to copy list:', err);
         res.status(500).json({ error: errorMessage(err) });
       }
     });
